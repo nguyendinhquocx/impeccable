@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, next]
   pull_request:
-    branches: [main]
+    branches: [main, next]
   workflow_dispatch:
     inputs:
       skill_workflow:
@@ -12,7 +12,8 @@ on:
         type: boolean
         default: false
   # Nightly full live-e2e matrix. The smoke groups already gate every PR; the
-  # full sweep is too slow for that, so it runs once a day against main.
+  # full sweep is too slow for that, so it runs once a day against next, where
+  # unreleased work lands (live-e2e-full checks next out on a schedule).
   schedule:
     - cron: '0 7 * * *'
 
@@ -66,6 +67,14 @@ jobs:
       matrix:
         node-version: [22.18.0, 24]
     steps:
+      # Main is what users install (the plugin marketplace, submodules and copies read it), so it moves only at a
+      # release: work merges into `next`, and main takes `next` (or a `hotfix/` branch) when a release ships.
+      - name: Check the pull request's base
+        if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.head_ref != 'next' && !startsWith(github.head_ref, 'hotfix/')
+        run: |
+          echo "::error title=Target next::Main moves only at a release. Retarget this pull request to next, then close and reopen it so CI runs against next (a base change alone starts no run): gh pr edit ${{ github.event.pull_request.number }} --base next && gh pr close ${{ github.event.pull_request.number }} && gh pr reopen ${{ github.event.pull_request.number }}"
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -116,6 +125,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.changes.outputs.detector == 'true'
+        with:
+          cache: rust
 
       - name: Install wasm-pack
         if: needs.changes.outputs.detector == 'true'
@@ -155,9 +166,10 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: impeccable-build-node-${{ matrix.node-version }}
-          # Ship the packaged zips, not the unpacked Firefox staging tree.
+          # Ship the packaged zips, not the unpacked staging trees.
           path: |
             dist/
+            !dist/extension-chrome/
             !dist/extension-firefox/
           retention-days: 7
 
@@ -188,7 +200,7 @@ jobs:
   # workspace has to build and pass its own tests there. Tests that need a
   # browser or the oracle skip when those are absent.
   rust-windows:
-    runs-on: windows-latest
+    runs-on: namespace-profile-impeccable-windows
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     steps:
@@ -201,7 +213,7 @@ jobs:
       - run: cargo test --workspace --no-fail-fast
 
   launcher-windows:
-    runs-on: windows-latest
+    runs-on: namespace-profile-impeccable-windows
     needs: changes
     if: needs.changes.outputs.core == 'true'
     steps:
@@ -362,20 +374,14 @@ jobs:
           bun-version: latest
 
       - name: Cache fixture npm downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.npm
-          key: ${{ runner.os }}-fixture-npm-${{ hashFiles('tests/framework-fixtures/**/files/package.json') }}
-          restore-keys: |
-            ${{ runner.os }}-fixture-npm-
 
       - name: Cache Playwright Chromium
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chromium-${{ hashFiles('package.json', 'bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-chromium-
 
       - name: Install dependencies
         run: bun install
@@ -436,6 +442,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The nightly sweep tests unreleased work; a manual run tests the ref it was started on.
+          ref: ${{ github.event_name == 'schedule' && 'next' || '' }}
 
       - name: Setup Node
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -448,20 +457,14 @@ jobs:
           bun-version: latest
 
       - name: Cache fixture npm downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.npm
-          key: ${{ runner.os }}-fixture-npm-${{ hashFiles('tests/framework-fixtures/**/files/package.json') }}
-          restore-keys: |
-            ${{ runner.os }}-fixture-npm-
 
       - name: Cache Playwright Chromium
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chromium-${{ hashFiles('package.json', 'bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-chromium-
 
       - name: Install dependencies
         run: bun install
@@ -527,21 +530,15 @@ jobs:
 
       - name: Cache fixture npm downloads
         if: ${{ env.ANTHROPIC_API_KEY != '' || env.DEEPSEEK_API_KEY != '' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.npm
-          key: ${{ runner.os }}-fixture-npm-${{ hashFiles('tests/framework-fixtures/**/files/package.json') }}
-          restore-keys: |
-            ${{ runner.os }}-fixture-npm-
 
       - name: Cache Playwright Chromium
         if: ${{ env.ANTHROPIC_API_KEY != '' || env.DEEPSEEK_API_KEY != '' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chromium-${{ hashFiles('package.json', 'bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-chromium-
 
       - name: Install dependencies
         if: ${{ env.ANTHROPIC_API_KEY != '' || env.DEEPSEEK_API_KEY != '' }}
@@ -559,6 +556,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: ${{ env.ANTHROPIC_API_KEY != '' || env.DEEPSEEK_API_KEY != '' }}
+        with:
+          cache: rust
 
       - name: Build the engine
         if: ${{ env.ANTHROPIC_API_KEY != '' || env.DEEPSEEK_API_KEY != '' }}
@@ -604,21 +603,15 @@ jobs:
 
       - name: Cache fixture npm downloads
         if: ${{ env.DEEPSEEK_API_KEY != '' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.npm
-          key: ${{ runner.os }}-fixture-npm-${{ hashFiles('tests/framework-fixtures/**/files/package.json') }}
-          restore-keys: |
-            ${{ runner.os }}-fixture-npm-
 
       - name: Cache Playwright Chromium
         if: ${{ env.DEEPSEEK_API_KEY != '' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1.7.0
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-chromium-${{ hashFiles('package.json', 'bun.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-playwright-chromium-
 
       - name: Install dependencies
         if: ${{ env.DEEPSEEK_API_KEY != '' }}
@@ -636,6 +629,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: ${{ env.DEEPSEEK_API_KEY != '' }}
+        with:
+          cache: rust
 
       - name: Build the engine
         if: ${{ env.DEEPSEEK_API_KEY != '' }}
