@@ -1,5 +1,8 @@
 name: Sync Generated Provider Output
 
+# The generated copies (plugin/ and the harness dirs) are what marketplace, `npx skills`, submodule and
+# direct-repo users install, so they change only at a skill release. Source on main runs ahead of them; this
+# workflow regenerates them on a `release/…` branch (or a branch it is dispatched on), never on main.
 on:
   push:
     branches: [main]
@@ -51,6 +54,13 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
+      # A sync on main would publish unreleased skill text to everyone who installs from the repo.
+      - name: Refuse main
+        if: github.ref_name == 'main'
+        run: |
+          echo "::error title=Not on main::The generated copies change only at a skill release. Run this on the release/… branch of the release pull request."
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
