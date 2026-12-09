@@ -586,10 +586,11 @@ fn loop_name(name: &str) -> String {
 }
 
 /// The `clientInfo.name`s of the harnesses Loop works in end to end (REN-3045, Paul's full or nothing): Claude Code,
-/// Codex and Antigravity, the CLI's `FULL_LIFECYCLE`. Exact names, so a client that only shares a word with them
+/// Codex, Antigravity and Cursor (the app is `cursor-vscode`, `cursor-agent` names itself `Cursor`), the CLI's
+/// `FULL_LIFECYCLE`. Exact names, so a client that only shares a word with them
 /// (Claude's chat app, `claude-ai`) is not taken for one; the walk in crates/cli/tests/account.rs ties the two lists
 /// together. Antigravity also names itself `agy` and `Google Antigravity` (`wants_underscores`).
-pub const LOOP_CLIENTS: &[&str] = &["claude-code", "codex-mcp-client", "antigravity-client"];
+pub const LOOP_CLIENTS: &[&str] = &["claude-code", "codex-mcp-client", "antigravity-client", "cursor-vscode", "Cursor"];
 
 /// Whether Loop works end to end in this client. Every other client, one that gives no name included, keeps
 /// Impeccable's other tools and gets none of Loop's.
@@ -747,11 +748,11 @@ fn rounded(
 ) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let args = request.pointer("/params/arguments").and_then(Value::as_object).cloned().unwrap_or_default();
-    let Some(path) = args.get(round::FIELD).and_then(Value::as_str) else {
+    let Some(path) = args.get(round::FIELD).and_then(Value::as_str).map(str::to_string) else {
         return said(&id, request, "Pass round: the path of the round's payload file.");
     };
     let here = cwd.map(std::path::Path::to_path_buf).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
-    let looks = match round::read(&here, path) {
+    let looks = match round::read(&here, &path) {
         Ok(r) => r,
         Err(line) => return said(&id, request, &line),
     };
@@ -766,9 +767,10 @@ fn rounded(
     let reply = held(&ask, key, tx, upstream);
     let Some(result) = reply.get("result") else { return reply };
     if result.get("isError") == Some(&Value::Bool(true)) {
-        return reply;
+        return round::refused(reply, &path);
     }
-    let again = "The card is posted but not every picture arrived, so it isn't shown yet. Post again with the same question_key.";
+    // Walked: after three failed tries an agent sent the looks as a list of words. The page is the better second place.
+    let again = &format!("The card is posted but not every picture arrived, so it isn't shown yet. Post again with the same question_key. If that fails too: {}.", round::page(&path));
     let Some(sent) = result.pointer("/content/0/text").and_then(Value::as_str).and_then(|t| serde_json::from_str::<Value>(t).ok()) else {
         return said(&id, request, again);
     };
@@ -783,8 +785,10 @@ fn rounded(
         }
     }
     let card = sent["id"].clone();
-    let mut done = round::done(sent, &looks);
-    if let (Some(wait), true) = (wait, card.is_string()) {
+    // Nobody answers a card Loop isn't open to show: the agent goes to the decision page at once.
+    let open = !round::closed(&sent);
+    let mut done = round::done(sent, &looks, &path);
+    if let (Some(wait), true) = (wait, card.is_string() && open) {
         let mut read = json!({ "id": card, "wait_seconds": wait });
         for (name, value) in [("from", from), ("workspace", workspace)] {
             if let Some(v) = value {
@@ -955,7 +959,7 @@ struct Service {
     unopened: Mutex<Option<std::sync::mpsc::Receiver<bool>>>,
     /// This session's claim on its inbox, once started: its instance goes with every call while held.
     inbox: std::sync::OnceLock<Arc<claims::Claims>>,
-    /// This folder's `Impeccable-Project` key (`health::repo_key`), cached once resolved.
+    /// This folder's `Impeccable-Project` key (`repo::repo_key`), cached once resolved.
     project: std::sync::OnceLock<String>,
 }
 
@@ -972,7 +976,7 @@ impl Service {
             return Some(key.as_str());
         }
         let cwd = self.cwd.as_deref()?;
-        let (key, _) = impeccable_account::health::repo_key(&cwd.display().to_string(), &self.env)?;
+        let (key, _) = impeccable_account::repo::repo_key(&cwd.display().to_string(), &self.env)?;
         let _ = self.project.set(key);
         self.project.get().map(String::as_str)
     }
