@@ -4,6 +4,14 @@ Interactive live variant mode: select elements in the browser, pick a design act
 
 Requires a local checkout with an HMR dev server or a static HTML file. Probe a busy default port before starting another server. Production sites are unsupported: inspect them with `{{scripts_path}}/impeccable detect <url>` or the browser extension, and never weaken production CSP or browser security.
 
+<claude>
+If context printed PLAN: pro or PLAN: team, run `{{scripts_path}}/impeccable designer --wait` in the background beside the dev server; do what it prints, then rerun it.
+</claude>
+
+<antigravity>
+If context printed PLAN: pro or PLAN: team, run `{{scripts_path}}/impeccable designer --wait` in the background beside the dev server; do what it prints, then rerun it.
+</antigravity>
+
 <codex>
 Codex: run live helper commands, the app dev server, and any dependency-installing setup with `sandbox_permissions: "require_escalated"` from the start; live mode depends on localhost and package-manager network access that the sandbox blocks.
 </codex>
@@ -13,7 +21,7 @@ Codex: run live helper commands, the app dev server, and any dependency-installi
 Execute in order. No step skipped, no step reordered. Tool `_instructions` override this file, except a printed `live-wrap` with empty `--element-id` and `--classes` (drop both and use the bare-element rule).
 
 1. `impeccable live --allow-missing-context --dev-url --auto-config`: boot (always with all three flags; see Start). If the request names or implies a file, route, or app inside a monorepo, infer the concrete path and add `--target <path>`; then run the rest of this live session from the returned `projectRoot`. Boot pins the app root in `.impeccable/live/roots.json`; PRODUCT.md and DESIGN.md resolve upward to git root.
-2. Open the page using `devUrl` plus the target route, or `pageUrls` for static folders. If `devUrl` is null, check open tabs, terminals, and config ports before starting `devCommand` in the background and re-booting. Never open `serverPort` (the helper). Tell the user the URL in one line, plus on a first session: click anything, say what to change, press Go (later use the bottom bar's crosshair). **Cursor:** `browser_navigate` before polling; **others:** use your browser tool or ask once.
+2. Open the page using `devUrl` plus the target route, or `pageUrls` for static folders. If `devUrl` is null, check open tabs, terminals, and config ports before starting `devCommand` in the background and re-booting. Never open `serverPort` (the helper). Tell the user the URL in one line, plus on a first session: click anything, say what to change, press Go (later use the bottom bar's crosshair). **Grok Build:** `browser_navigate` before polling; **others:** use your browser tool or ask once.
 3. Poll loop with the default long timeout (600000 ms). Run `impeccable live-poll` again immediately after every event or `--reply`; Codex runs this one-shot poll in the foreground. Never pass a short `--timeout=`. If the **Impeccable mark** dims with a pulsing amber dot, restart `live-poll`.
 4. On `generate`: generate in this thread, write variants in one atomic edit, `--reply done`, and poll. Never screenshot or QA before accept; apply craft-floor by construction.
 5. On `steer`: handle `message` on `pageUrl`, `--reply steer_done`, and poll.
@@ -23,7 +31,7 @@ Execute in order. No step skipped, no step reordered. Tool `_instructions` overr
 
 Harness policy:
 - **Claude Code**: background task (no short timeout); never block the shell.
-- **Cursor**: one-shot poll in a background terminal notifying on `"type":"(steer|generate|accept|discard|manual_edit_apply|variant_mount_failed|prefetch|exit)"`; never `--stream`.
+- **Grok Build**: one-shot poll in a background terminal notifying on `"type":"(steer|generate|accept|discard|manual_edit_apply|variant_mount_failed|prefetch|exit)"`; never `--stream`.
 - **Codex**: one-shot poll in a yielded foreground exec session (no `&`, no `--stream`); keep servicing it until an event returns, never idle outside a Pause.
 - **Other harnesses**: one-shot foreground unless background stdout returns reliably.
 
@@ -49,7 +57,7 @@ LOOP:
 
 **Pause**: after three consecutive timeouts (~30 minutes idle), stop polling, tell the user the page stays live and to reply once they act, and end your turn; their next message resumes with `live-poll`.
 
-On `variant_mount_failed` (`variant`, `url`, `error`), fix the variant files and reply `--reply EVENT_ID done --file <manifest or source path>`; the browser retries automatically. **Stream mode** (`--stream`, experimental, never Cursor) emits one JSON line per event where incremental stdout is reliable.
+On `variant_mount_failed` (`variant`, `url`, `error`), fix the variant files and reply `--reply EVENT_ID done --file <manifest or source path>`; the browser retries automatically. **Stream mode** (`--stream`, experimental, never Grok Build) emits one JSON line per event where incremental stdout is reliable.
 
 ## Start
 

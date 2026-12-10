@@ -1399,6 +1399,10 @@ fn append_product(parts: &mut Parts, ctx: &Ctx) {
 /// Pro or Team and sign-in is offered. Context loads no account state itself.
 pub const PLAN_ENV: &str = "IMPECCABLE_CONTEXT_PLAN";
 
+/// Set by the CLI router alone, alongside `PLAN_ENV`, when the working folder has no GitHub
+/// `origin` remote: the connect URL for the configured account (production or staging).
+pub const FOUNDATIONS_CONNECT_ENV: &str = "IMPECCABLE_CONTEXT_FOUNDATIONS_CONNECT";
+
 /// Set by the CLI router alone, from the cached How we build reply: the comma-joined ids of the
 /// choices that change how the skill works (`skiplayouts`, `skipdirections`) and are on for this
 /// repository. Context reads no account state for it itself.
@@ -1412,7 +1416,7 @@ const HOW_WE_BUILD_TOKENS: [(&str, &str); 2] =
 /// follows them never reads `loop.post`'s `round` field on its own (walked, REN-3035): this line
 /// sends it there. How to post lives in that field's description, which only a signed-in
 /// session with Loop is served.
-pub const LOOP_ROUND: &str = "LOOP_ROUND: with loop.post among your tools, a direction or layout round whose cards are all HTML sketches goes to Loop, not the decision page. Write the payload and every sketch first, then follow the round field of loop.post in place of serve-question --start. Serve the decision page only when that field says to.";
+pub const LOOP_ROUND: &str = "LOOP_ROUND: with loop.post among your tools, a direction or layout round whose cards are all HTML sketches goes to Loop, not the decision page. Write the payload first, then follow the round field of loop.post in place of serve-question --start. Serve the decision page only when that field says to.";
 
 /// The token printed when the person's Taste has settled (a distilled principle is served).
 pub const TASTE_SETTLED: &str = "TASTE_SETTLED";
@@ -1424,6 +1428,12 @@ fn append_account(parts: &mut Parts, env: &Env, focus: Option<&str>) {
     // every Pro call. No price, no upsell, and no line at all on Free.
     if let Some(plan) = env.get(PLAN_ENV).filter(|p| matches!(p.as_str(), "pro" | "team")) {
         insert_before_documents(parts, format!("PLAN: {plan}"));
+        if let Some(url) = env
+            .get(FOUNDATIONS_CONNECT_ENV)
+            .filter(|u| u.starts_with("https://") && !u.chars().any(char::is_control))
+        {
+            insert_before_documents(parts, format!("FOUNDATIONS_CONNECT: {url}"));
+        }
         insert_before_documents(parts, LOOP_ROUND.to_string());
     }
     let on: Vec<&str> = env.get(HOW_WE_BUILD_ENV).map(|v| v.split(',').collect()).unwrap_or_default();
@@ -1592,6 +1602,14 @@ mod skill_version_tests {
                 if product { assert!(text.find("PLAN:").unwrap() < text.find("# PRODUCT.md").unwrap()); }
             }
         }
+        // FOUNDATIONS_CONNECT prints only alongside PLAN: pro|team and only for https:// URLs without control chars.
+        env.remove(super::PLAN_ENV);
+        env.insert(super::FOUNDATIONS_CONNECT_ENV.into(), "https://app.impeccable-staging.style/app/-/connect".into());
+        assert!(!out(&env).contains("FOUNDATIONS_CONNECT:"));
+        env.insert(super::PLAN_ENV.into(), "pro".into());
+        assert!(out(&env).contains("FOUNDATIONS_CONNECT: https://app.impeccable-staging.style/app/-/connect"));
+        env.insert(super::FOUNDATIONS_CONNECT_ENV.into(), "http://insecure.example".into());
+        assert!(!out(&env).contains("FOUNDATIONS_CONNECT:"));
         std::fs::remove_dir_all(home).unwrap();
     }
 

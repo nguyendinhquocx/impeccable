@@ -439,18 +439,23 @@ describe('Live pill', () => {
     const pa = root?.querySelector('.pa');
     return {
       tag: root?.querySelector('.tag:not([hidden])')?.textContent ?? null,
+      picked: pa?.querySelector('.sel-pill .sp-name')?.textContent ?? null,
       pill: pa && !pa.hidden ? [...pa.querySelectorAll('input, button, span, div:not(:has(*))')].map((n) => n.textContent.trim() || n.getAttribute('aria-label') || n.placeholder).filter(Boolean).join(' ') : '',
-      versions: [...(pa?.querySelectorAll('.strip button') ?? [])].map((b) => `${b.textContent}${b.getAttribute('aria-pressed') === 'true' ? '*' : ''}`),
+      versions: [...(pa?.querySelectorAll('.vstrip button') ?? [])].map((b) => `${b.textContent}${b.getAttribute('aria-pressed') === 'true' ? '*' : ''}`),
     };
   });
   // A real click: the pill acts only on the person's own input.
   const press = async (selector) => (await pillPage.evaluateHandle((sel) => ImpeccableLive.pill.root().querySelector(sel), selector)).asElement().click();
-  // Every action is a key under the field; a press draws at once.
-  const drawWith = (action) => press(`[data-go="${action}"]`);
+  // Select a sub-command from the 3x3 action popover and submit with Go.
+  const drawWith = async (action) => {
+    await press('[data-a="actions"]');
+    await press(`.act-pop [data-act="${action}"]`);
+    await press('[data-a="go"]');
+  };
   const pageState = () => pill(() => [document.body.innerHTML, document.head.innerHTML]);
   const waitFor = (fn) => pillPage.waitForFunction(fn, { timeout: 5000 });
-  const versionsShown = (n) => waitFor(`ImpeccableLive.pill?.root().querySelectorAll('.strip button').length === ${n}
-    && !ImpeccableLive.pill.root().querySelector('.pill[aria-busy="true"]')`);
+  const versionsShown = (n) => waitFor(`ImpeccableLive.pill?.root().querySelectorAll('.vstrip button').length === ${n}
+    && !ImpeccableLive.pill.root().querySelector('.cbar[aria-busy="true"]')`);
 
   before(async () => {
     pillPage = await browser.newPage();
@@ -483,15 +488,17 @@ describe('Live pill', () => {
     await pillPage.mouse.move(cta.x + 8, cta.y + 8);
     assert.equal((await ui()).tag, 'a');
     await pillPage.mouse.click(cta.x + 8, cta.y + 8);
-    assert.match((await ui()).pill, /Describe a change Go Bolder/);
+    assert.match((await ui()).pill, /Describe a change.*Action/);
     // Esc lets go of the link, and the hero is picked instead.
     await pillPage.keyboard.press('Escape');
     const hero = await (await pillPage.$('#hero')).boundingBox();
     await pillPage.mouse.move(hero.x + hero.width - 10, hero.y + hero.height - 10);
     await pillPage.mouse.click(hero.x + hero.width - 10, hero.y + hero.height - 10);
-    assert.equal((await ui()).tag, 'Hero');
-    assert.deepEqual(await pill(() => [...ImpeccableLive.pill.root().querySelectorAll('[data-go]')].map((b) => b.textContent)),
+    assert.equal((await ui()).picked, 'Hero');
+    await press('[data-a="actions"]');
+    assert.deepEqual(await pill(() => [...ImpeccableLive.pill.root().querySelectorAll('.act-pop [data-act]')].map((b) => b.textContent)),
       ['Bolder', 'Quieter', 'Distill', 'Polish', 'Typeset', 'Colorize', 'Layout', 'Delight', 'Overdrive']);
+    await pillPage.keyboard.press('Escape'); // closes action popover
     assert.equal(navigated, false, 'a picking click opened the link');
   });
 
@@ -565,6 +572,17 @@ describe('Live pill', () => {
     await versionsShown(5);
     const frames = () => pill(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
     try {
+      await pillPage.setViewport({ width: 390, height: 700 });
+      await frames();
+      // Quick theme toggle flips light/dark on the bar, and both bars stay inside a 390px viewport.
+      await press('.gbar [data-a="theme"]');
+      const firstTheme = await pill(() => ImpeccableLive.pill.root().querySelector('.ui').getAttribute('data-bar-theme'));
+      assert.ok(firstTheme === 'light' || firstTheme === 'dark', `theme toggle set ${firstTheme}`);
+      await press('.gbar [data-a="theme"]');
+      const secondTheme = await pill(() => ImpeccableLive.pill.root().querySelector('.ui').getAttribute('data-bar-theme'));
+      assert.equal(secondTheme, firstTheme === 'dark' ? 'light' : 'dark');
+      const gbarRect = await pill(() => { const r = ImpeccableLive.pill.root().querySelector('.gbar').getBoundingClientRect(); return { left: r.left, right: r.right, width: innerWidth }; });
+      assert.ok(gbarRect.left >= 0 && gbarRect.right <= gbarRect.width, `gbar sits at ${gbarRect.left}..${gbarRect.right} in ${gbarRect.width}`);
       await pillPage.setViewport({ width: 320, height: 700 });
       await frames();
       const outside = await pill(() => [...ImpeccableLive.pill.root().querySelectorAll('.pa button')]
@@ -572,8 +590,12 @@ describe('Live pill', () => {
       assert.deepEqual(outside, []);
       await pill(() => { document.body.style.height = '4000px'; scrollTo(0, 3000); });
       await frames();
-      const bar = await pill(() => { const r = ImpeccableLive.pill.root().querySelector('.pa').getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: innerHeight }; });
-      assert.ok(bar.top >= 0 && bar.bottom <= bar.height, `the bar sits at ${bar.top}..${bar.bottom} in a window ${bar.height} high`);
+      const bar = await pill(() => {
+        const r = ImpeccableLive.pill.root().querySelector('.pa').getBoundingClientRect();
+        const g = ImpeccableLive.pill.root().querySelector('.gbar').getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, gbarTop: g.top, height: innerHeight };
+      });
+      assert.ok(bar.top >= 0 && bar.bottom <= bar.gbarTop, `the bar sits at ${bar.top}..${bar.bottom} above gbar at ${bar.gbarTop} in a window ${bar.height} high`);
     } finally {
       await pill(() => { scrollTo(0, 0); document.body.style.height = ''; });
       await pillPage.setViewport({ width: 1024, height: 700 });
@@ -856,18 +878,19 @@ describe('Check list on the page', () => {
   });
 
   it('keeps only the rules with an element inside a pick', async () => {
-    const { rows, unsure } = await check.evaluate((f) => globalThis.__impeccableAlign.showCheck({ detector: f.detector }, '.cards'), found);
-    assert.deepEqual([rows.map((r) => [r.n, r.what, r.where]), unsure], [[[1, 'Label above a heading', '.cards .eyebrow:nth-child(2)']], false]);
-    assert.deepEqual(await check.evaluate(() => globalThis.__impeccableAlign.showCheck({}, '.missing')), { rows: [], unsure: false, gone: true }, 'a pick no longer on the page checks nothing');
+    const { rows } = await check.evaluate((f) => globalThis.__impeccableAlign.showCheck({ detector: f.detector }, '.cards'), found);
+    assert.deepEqual(rows.map((r) => [r.n, r.what, r.where]), [[1, 'Label above a heading', '.cards .eyebrow:nth-child(2)']]);
+    assert.deepEqual(await check.evaluate(() => globalThis.__impeccableAlign.showCheck({}, '.missing')), { rows: [], gone: true }, 'a pick no longer on the page checks nothing');
   });
 
-  // Catches (REN-3145) a pick's own design misses dropped because a counted finding elsewhere ("(and 2 more)") may also
-  // speak for it: the pick said "Design wasn't checked" and hid the misses inside it.
-  it('keeps a pick’s own design rows when a counted finding outside it may also speak for elements inside', async () => {
-    const counted = { detector: [{ selector: '.hero h1', findings: [{ type: 'low-contrast', name: 'Low contrast text', detail: '3.1:1 (and 2 more)' }] }] };
-    assert.deepEqual(await check.evaluate((f) => globalThis.__impeccableAlign.showCheck(f, '.cards'), counted), { rows: [], unsure: true });
-    const inside = { detector: [...counted.detector, { selector: '.cards .eyebrow:nth-child(2)', findings: [{ type: 'eyebrow', name: 'Label above a heading', detail: 'one' }] }] };
-    const { rows, unsure } = await check.evaluate((f) => globalThis.__impeccableAlign.showCheck(f, '.cards'), inside);
-    assert.deepEqual([rows.map((r) => [r.n, r.kind, r.what]), unsure], [[[1, 'design', 'Label above a heading']], true]);
+  // Catches (REN-3145, Paul's Loop answer 01a25907) a pick's design rows guessed from a folded list: with every element
+  // of a rule listed (the core's unfoldRepeats), the pick gets exactly the rule's elements inside it, and one outside
+  // speaks for nothing in it.
+  it('reads inside or outside the pick from every element of a rule', async () => {
+    const pair = (selector) => ({ selector, findings: [{ type: 'low-contrast', name: 'Low contrast text', detail: '3.1:1' }] });
+    const outside = { detector: [pair('.hero h1'), pair('.hero p')] };
+    assert.deepEqual(await check.evaluate((f) => globalThis.__impeccableAlign.showCheck(f, '.cards'), outside), { rows: [] });
+    const { rows } = await check.evaluate((f) => globalThis.__impeccableAlign.showCheck(f, '.cards'), { detector: [...outside.detector, pair('.cards .eyebrow:nth-child(2)')] });
+    assert.deepEqual(rows.map((r) => [r.n, r.kind, r.what, r.where]), [[1, 'design', 'Low contrast text', '.cards .eyebrow:nth-child(2)']]);
   });
 });
