@@ -103,14 +103,7 @@ jobs:
           # a fresh origin/main, so pushed output always matches the source
           # state it lands on.
           for attempt in 1 2 3 4 5; do
-            # Stage each generated path that exists on disk or in the git index
-            # so retired harness dirs (e.g. .grok) stage their removal cleanly
-            # on the first release and are skipped on subsequent releases.
-            for p in $GENERATED_PATHS; do
-              if [ -e "$p" ] || [ -n "$(git ls-files -- "$p")" ]; then
-                git add -A -- "$p"
-              fi
-            done
+            git add $GENERATED_PATHS
             if git diff --cached --quiet; then
               # The race that beat us was another sync (or the rebuilt output
               # matches the new main); nothing left to push.
