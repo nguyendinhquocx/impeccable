@@ -59,7 +59,7 @@ jobs:
           name: ${{ matrix.short == 'windows-x64' && 'unsigned-windows-x64' || format('impeccable-{0}', matrix.short) }}
           path: target/${{ matrix.target }}/release/impeccable${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
-  sign-windows:
+  loop-fallback-matrix:
     needs: build
     runs-on: windows-latest
     timeout-minutes: 15

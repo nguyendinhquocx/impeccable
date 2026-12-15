@@ -17,7 +17,7 @@
 // The person's Allow comes from the side panel only, never from the page. How it ends: Stop, the tab
 // closing, `browser_end`, the agent going away, the host going away, ten minutes idle, or an hour in all.
 import { AGENT, DEVICES, ops, releaseMouse, stopOpening, walk, hooks } from './driver.js';
-import { askSite } from './control.js';
+import { askSite, askingJourney, withdrawJourney } from './control.js';
 import { sync as rulesNow } from './net-hold.js';
 import { isConsentPage, isOwnPage, webOrigin } from './guard.js';
 import { current, dispatch, onView } from './store.js';
@@ -112,8 +112,8 @@ async function mayUse(origin) {
   if (session.allowed.includes(origin)) { allow(origin); return 'allowed'; }
   if (!askNext && (await alwaysSites()).includes(origin)) { allow(origin); return 'allowed'; }
   const host = new URL(origin).host;
-  const stopNotice = notice(host);
-  const said = await askSite(host).finally(stopNotice);
+  const unmark = markAsk(host);
+  const said = await askSite(host).finally(unmark);
   if (said === 'once' || said === 'always') askNext = false;
   if (said === 'always') await addSite(origin);
   if (said === 'once' || said === 'always') { allow(origin); return 'allowed'; }
@@ -143,9 +143,17 @@ function logged(did) {
 
 /** The page's accessibility tree as the agent reads it: one line a node, a [ref] on each control, cut at its size. */
 async function treeText() {
-  const { value } = await ops.hear({ what: 'tree' });
-  const nodes = new Map((value?.nodes ?? []).map((n) => [n.nodeId, n]));
-  const root = value?.nodes?.find((n) => !n.parentId && n.role?.value === 'RootWebArea') ?? value?.nodes?.[0];
+  let { value } = await ops.hear({ what: 'tree' });
+  if (value?.unavailable || !Array.isArray(value?.nodes) || !value.nodes.length) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    ({ value } = await ops.hear({ what: 'tree' }));
+  }
+  if (value?.unavailable || !Array.isArray(value?.nodes) || !value.nodes.length) {
+    refs = new Map();
+    return null;
+  }
+  const nodes = new Map(value.nodes.map((n) => [n.nodeId, n]));
+  const root = value.nodes.find((n) => !n.parentId && n.role?.value === 'RootWebArea') ?? value.nodes[0];
   const CONTROLS = new Set(['link', 'button', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'listbox', 'option', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'switch', 'slider', 'spinbutton', 'treeitem']);
   const QUIET = new Set(['generic', 'none', 'InlineTextBox', 'LineBreak', 'presentation']);
   refs = new Map();
@@ -162,7 +170,8 @@ async function treeText() {
       const ref = CONTROLS.has(role) && Number.isInteger(node.backendDOMNodeId) ? node.backendDOMNodeId : null;
       if (ref !== null) refs.set(ref, name || role);
       const val = node.value?.value;
-      const line = `${'  '.repeat(depth)}${role}${name ? ` "${name}"` : ''}${node.secret ? ' (may hold a password, card or code: not read)' : ''}${val !== undefined && val !== '' ? ` = "${String(val).slice(0, 80)}"` : ''}${ref !== null ? ` [${ref}]` : ''}`;
+      const hidden = node.secret ? ' (may hold a password, card or code: not read)' : node.withheld ? ' (name hidden)' : '';
+      const line = `${'  '.repeat(depth)}${role}${name ? ` "${name}"` : ''}${hidden}${val !== undefined && val !== '' ? ` = "${String(val).slice(0, 80)}"` : ''}${ref !== null ? ` [${ref}]` : ''}`;
       size += line.length + 1;
       if (size > TREE_CHARS) { cut = true; return; }
       lines.push(line);
@@ -179,7 +188,9 @@ async function treeText() {
 async function page(note = '') {
   const tab = await chrome.tabs.get(walk.tabId).catch(() => null);
   const head = `${tab?.title ? `${tab.title.slice(0, 200)}\n` : ''}${walk.url}`;
-  return text(`${note ? `${note}\n` : ''}${head}\n\n${await treeText()}`);
+  const tree = await treeText();
+  if (tree === null) return refused(`${note ? `${note}\n` : ''}${head}\n\nThe accessibility tree could not be read right now. Try again in a moment, or take a screenshot.`);
+  return text(`${note ? `${note}\n` : ''}${head}\n\n${tree}`);
 }
 
 /** Midpoint of a control by its ref at the current scroll position (without scrolling). */
@@ -233,6 +244,8 @@ async function open(url) {
   if (isOwnPage(url, true)) return refused('Impeccable’s own pages don’t open for agents.');
   if (isConsentPage(url)) return refused(CONSENT_LINE);
   if (walk?.agent) return go(url);
+  // A waiting journey's question in the side panel only offers one: it gives way to the agent.
+  withdrawJourney();
   if (isLive(current())) return refused('A journey is using the browser right now. Try again when it has finished.');
   if (!session.started) {
     await notePanel();
@@ -261,22 +274,19 @@ function endWaiting() {
   leavePanel();
 }
 
-/** The notice, the icon's mark, and a focused approval window (when the side panel didn't open) while a site question waits. */
-const NOTICE = 'impeccable-agent-site';
+/** The icon's mark, and a focused approval window (when the side panel didn't open) while a site question waits. */
 const ASK_BADGE_BG = '#d97706';
 const ASK_BADGE_FG = '#ffffff';
 let promptWindowId = null;
 chrome.windows?.onRemoved?.addListener((id) => {
   if (id === promptWindowId) promptWindowId = null;
 });
-function notice(host) {
+function markAsk(host) {
   let done = false;
   let ownPromptId = null;
   const agent = session?.name ?? 'Your agent';
   // Tell the local MCP relay that Chrome is waiting on a site approval so it can nudge Loop (older relays ignore frames without `id`).
   post(port, { event: 'ask-site', host, agent });
-  void Promise.resolve(chrome.notifications?.create(NOTICE, { type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon-128.png'), requireInteraction: true,
-    title: COPY.yourAgent.notice(session?.name, host), message: COPY.yourAgent.noticeHow })).catch(() => undefined);
   void Promise.resolve(chrome.action.setBadgeBackgroundColor?.({ color: ASK_BADGE_BG })).catch(() => undefined);
   void Promise.resolve(chrome.action.setBadgeTextColor?.({ color: ASK_BADGE_FG })).catch(() => undefined);
   void Promise.resolve(chrome.action.setBadgeText({ text: '?' })).catch(() => undefined);
@@ -325,30 +335,9 @@ function notice(host) {
       if (promptWindowId === winId) promptWindowId = null;
       void Promise.resolve(chrome.windows?.remove?.(winId)).catch(() => undefined);
     }
-    void Promise.resolve(chrome.notifications?.clear(NOTICE)).catch(() => undefined);
     void Promise.resolve(chrome.action.setBadgeText({ text: '' })).catch(() => undefined);
   };
 }
-// The person's click on the notice is their press: focus the approval popup if open and open the side panel on the agent's tab.
-chrome.notifications?.onClicked.addListener((id) => {
-  if (id !== NOTICE) return;
-  if (promptWindowId !== null) {
-    void Promise.resolve(chrome.windows?.update?.(promptWindowId, { focused: true })).catch(() => undefined);
-  }
-  const targetTabId = (walk?.agent && Number.isInteger(walk.tabId)) ? walk.tabId : Number.isInteger(panelBefore?.tabId) ? panelBefore.tabId : null;
-  if (targetTabId !== null) {
-    if (panelBefore && !(panelBefore.open && targetTabId === panelBefore.tabId)) panelBefore.openedTabs.add(targetTabId);
-    void openTabPanel(targetTabId);
-  } else {
-    void chrome.tabs?.query?.({ active: true, lastFocusedWindow: true }).then(([front]) => {
-      if (!Number.isInteger(front?.id)) return;
-      if (panelBefore && !(panelBefore.open && front.id === panelBefore.tabId)) panelBefore.openedTabs.add(front.id);
-      return openTabPanel(front.id);
-    }).catch(() => undefined);
-  }
-  void Promise.resolve(chrome.notifications.clear(NOTICE)).catch(() => undefined);
-});
-
 /** At the session's start: was the side panel open? If not, it opens for the active tab during the run (where Chrome lets it). */
 async function notePanel() {
   if (panelBefore) return;
@@ -651,7 +640,7 @@ function stop() {
 // agent waits for its first Allow, when no tab closes at all. An agent that leaves meanwhile can't undo it.
 let agentLive = false;
 onView((view) => {
-  if (agentLive && view.state === 'stopped') stop();
+  if (agentLive && view.state === 'stopped' && !askingJourney()) stop();
   agentLive = view.agent && isLive(view);
 });
 
