@@ -33,6 +33,8 @@ mod loop_listen;
 mod designer;
 mod designer_hook;
 mod agent_block;
+mod agent_consent;
+mod login_questions;
 mod harness_catalog;
 mod agent_lines;
 mod switch_sync;
@@ -41,6 +43,7 @@ mod setup_report;
 mod engine_cleanup;
 mod install_sign_in;
 mod walkthrough;
+mod film_admit;
 mod try_target;
 
 /// Applies a leading hidden `--local` or `--staging` (strips it, sets the rehearsal target's environment in

@@ -440,6 +440,22 @@ pub fn scope_offered(account: &config::Account, scope: &str, within: std::time::
     stale_grant::offers_checked(account, scope, within)
 }
 
+/// Whether a sign-in to another account service is recorded in this Impeccable home: production
+/// while staging signs out, say. Their agents' lines are the same, so a sign-out leaves them while
+/// the other sign-in stands. Files only.
+pub fn other_sign_in_recorded(io: &Io) -> bool {
+    let Ok(account) = Account::from_env(&io.env) else { return false };
+    let own = account.dir();
+    let Ok(entries) = std::fs::read_dir(account.home.join("account")) else { return false };
+    entries.flatten().map(|e| e.path()).filter(|dir| *dir != own).any(|dir| {
+        let Ok(Some(bytes)) = store::read_private(&dir.join("state.json")) else { return false };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+        // The state names its service; it counts only where it sits in that service's own folder.
+        v["signed_in"] == true
+            && v["issuer"].as_str().is_some_and(|issuer| Account { issuer: issuer.to_string(), home: account.home.clone() }.dir() == dir)
+    })
+}
+
 /// Whether an active sign-in is recorded on this machine and lacks `taste:read`
 /// (pure local state read: no network, no Keychain prompt). Returns `false` when
 /// signed out or when the current sign-in already holds `taste:read`.
@@ -799,6 +815,7 @@ pub fn run_whoami(args: &[String], io: &mut Io) -> i32 {
 }
 
 const LOGIN_USAGE: &str = "Usage: impeccable login [--no-browser] [--force] [--auth-only]
+       impeccable login [--agent-files yes|no] [--setup-report yes|no]
 
 Set up Impeccable: installs the skills for your coding tools first if they aren't
 there yet (as `impeccable install -y` does), then signs in to your Impeccable
@@ -808,6 +825,10 @@ Options:
   --no-browser   Print the sign-in link on stdout instead of opening a browser
   --force        Sign in again even when already signed in
   --auth-only    Sign in only; skip skill install, MCP setup, and post-login follow-ups
+
+Recording the person's answers (an agent that helped them sign in asks them, then runs this):
+  --agent-files yes|no    Whether Impeccable adds its session lines to your agents' user settings
+  --setup-report yes|no   Whether this machine reports its Impeccable setup to your account once a day
 ";
 
 /// Start the system browser on `url`. Never through a shell: the URL is an
