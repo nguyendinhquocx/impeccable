@@ -125,7 +125,7 @@ export function redactWalkText(raw, tab = walk) {
   return matcher && !matcher.empty ? matcher.redact(raw) : raw;
 }
 
-/** Redacts any secret values remembered during the current walk from a URL (plain, percent-encoded, base64, or entity forms). */
+/** Redacts any secret values remembered during the current walk from a URL. */
 export function redactWalkUrl(raw, tab = walk) {
   if (typeof raw !== 'string' || !raw) return raw;
   if (tab?.secretStoreFull) return '(hidden)';
@@ -861,6 +861,15 @@ function emptying(tab, { sessionId }, method, params) {
   return GUARDED.has(method);
 }
 
+/** How long the tab's page may take over what is asked of it as the walk lets go (`farewell`). */
+const FAREWELL_MS = 2000;
+/**
+ * What the walk asks of its tab as it lets go. A page that stopped answering (a script that never ends, a print box)
+ * answers none of it, and must not keep the walk: every later journey would be refused its tab. What it still owes then
+ * goes as the debugger leaves.
+ */
+const farewell = (work) => within(work, FAREWELL_MS, 'slow').catch(() => undefined);
+
 /** Ends the walk from in here: the debugger leaves at once (`emptied` aside), and the other end is told why. */
 export async function endWalk(told, why, { tidy = false } = {}) {
   const tab = walk;
@@ -868,7 +877,7 @@ export async function endWalk(told, why, { tidy = false } = {}) {
   const goes = ownsTab(tab);
   rememberTyped(tab);
   tab.ending = true;
-  if (tidy) for (const hook of hooks.closing) { try { await hook(tab); } catch { /* the tab may be gone */ } }
+  if (tidy) for (const hook of hooks.closing) await farewell((async () => hook(tab))());
   if (walk !== tab) return;
   const slower = emptied(tab, why, goes);
   if (slower) {
@@ -878,8 +887,7 @@ export async function endWalk(told, why, { tidy = false } = {}) {
   }
   walk = null;
   clearWalkSecrets(tab);
-  await unsize(tab);
-  await unhook(tab);
+  await farewell(Promise.all([unsize(tab), unhook(tab)]));
   await chrome.debugger.detach({ tabId: tab.tabId }).catch(() => undefined);
   if (!slower) say({ ...told, writes: writesOf(tab) });
   await letGo(tab, why, goes);
@@ -1575,7 +1583,7 @@ async function coverFrames(on) {
 /**
  * Run by the extension in each frame: covers non-field elements whose rendered text, input value, alt text, or CSS
  * pseudo-element content echoes any remembered walk secret or any confirmed secret field currently on the page
- * (including plain, split-across-elements, URL-encoded, HTML-entity, base64/base64url, and hex forms). Self-contained
+ * (whole or split across elements, in any letter case, and numbers however they are spaced). Self-contained
  * so `chrome.scripting.executeScript` can serialize it into every frame and pierce open/closed shadow roots.
  */
 export function coverEchoes(on, forMs, needles) {
@@ -1849,234 +1857,47 @@ export function coverEchoes(on, forMs, needles) {
     return { covered: 0, bare: 0, learned: [] };
   }
 
-  const SEP_NO_H = /^[\s\u00a0\u200b-\u200d\u2060\ufeff\u00ad]$/;
-  const SEP_H = /^[\s\u00a0\u200b-\u200d\u2060\ufeff\u00ad-]$/;
-  const ALNUM = /^[A-Za-z0-9]$/;
-  const DIGIT = /^\d$/;
-  const ENC = new TextEncoder();
-  const DEC = new TextDecoder('utf-8', { fatal: false });
-  const DEC_STRICT = new TextDecoder('utf-8', { fatal: true });
-  const ENT = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', plus: '+', sol: '/', equals: '=', colon: ':', num: '#', percnt: '%', commat: '@', lowbar: '_', hyphen: '-', dash: '-' };
-  const toB64 = (s) => { const b = ENC.encode(s); let bin = ''; for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(bin); };
-  const fromB64 = (tok) => {
-    if (tok.length > 2048) return null;
-    const u = tok.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
-    if (u.length < 4 || u.length % 4 === 1) return null;
-    try {
-      const bin = atob(u + '='.repeat((4 - (u.length % 4)) % 4));
-      const b = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
-      return DEC.decode(b);
-    } catch { return null; }
-  };
-  const fromHex = (tok) => {
-    if (tok.length < 6 || tok.length > 2048 || tok.length % 2 !== 0) return null;
-    const b = new Uint8Array(tok.length / 2);
-    for (let i = 0; i < b.length; i++) b[i] = parseInt(tok.slice(i * 2, i * 2 + 2), 16);
-    try { return DEC_STRICT.decode(b); } catch { return null; }
-  };
-  const foldLower = (text) => {
-    let lower = '';
-    const starts = [], ends = [];
-    for (let i = 0; i < text.length;) {
-      const cp = text.codePointAt(i);
-      const step = cp > 0xffff ? 2 : 1;
-      const f = text.slice(i, i + step).toLowerCase().replace(/ς/g, 'σ');
-      lower += f;
-      for (let k = 0; k < f.length; k++) { starts.push(i); ends.push(i + step); }
-      i += step;
+  // The same rules as `compileSecretMatcher` in redact.js, repeated because this function runs inside the page.
+  // Text without its spaces (for a number, its hyphens too) and in one letter case, with where each character stood.
+  // Lower, upper, lower: letters whose other case is longer (\u00df and SS, \u0130) come out the same either way.
+  const squeeze = (text, drop) => {
+    const from = [], to = [], gaps = [];
+    let out = '', i = 0, gap = 0;
+    for (const c of text) {
+      if (drop.test(c)) gap += 1;
+      else {
+        const same = c.toLowerCase().toUpperCase().toLowerCase();
+        out += same;
+        for (let k = 0; k < same.length; k++) { from.push(i); to.push(i + c.length); gaps.push(gap); }
+      }
+      i += c.length;
     }
-    return { lower, starts, ends };
+    return { out, from, to, gaps };
   };
-  const entries = [...vals].sort((a, b) => b.length - a.length).map((raw) => {
-    const compactNum = raw.replace(/[\s\u00a0\u200b-\u200d\u2060\ufeff\u00ad-]+/g, '');
-    const isNumeric = compactNum.length >= 3 && compactNum.length <= 32 && /^\d+$/.test(compactNum);
-    const lower = foldLower(raw).lower;
-    const compact = foldLower(raw.replace(/[\s\u00a0\u200b-\u200d\u2060\ufeff\u00ad]+/g, '')).lower;
-    const b64Set = new Set();
-    for (const base of isNumeric && compactNum !== raw ? [raw, compactNum] : [raw]) {
-      const std = toB64(base).replace(/=+$/, '');
-      if (std.length >= 4) { b64Set.add(std); b64Set.add(std.replace(/\+/g, '-').replace(/\//g, '_')); }
-    }
-    return { raw, lower, isNumeric, compactNum, compact, b64: [...b64Set] };
+  const SPACE = /\s/, SPACE_OR_HYPHEN = /[\s-]/;
+  const known = [...vals].map((v) => {
+    const digits = v.replace(/[\s-]/g, '');
+    const number = digits.length >= 3 && digits.length <= 32 && /^\d+$/.test(digits);
+    const find = number ? digits : squeeze(v, SPACE).out;
+    return { find, number, short: find.length <= 3, tiny: find.length < 3, spaced: SPACE.test(v), letter: number ? /\d/ : /[\p{L}\p{N}]/u };
   });
-  const okBound = (text, start, end, numeric, needle) => {
-    if (numeric) return !(start > 0 && DIGIT.test(text[start - 1])) && !(end < text.length && DIGIT.test(text[end]));
-    if (start > 0 && ALNUM.test(needle[0]) && ALNUM.test(text[start - 1])) return false;
-    if (end < text.length && ALNUM.test(needle[needle.length - 1]) && ALNUM.test(text[end])) return false;
-    return true;
-  };
-  const scanDirect = (text, minLen = 3) => {
-    const out = [];
-    if (!text) return out;
-    const { lower, starts: lowerStarts, ends: lowerEnds } = foldLower(text);
-    let normStr = null, normStarts = null, normEnds = null, caseStr = null, caseIdx = null;
-    const prep = () => {
-      if (normStr !== null) return;
-      normStr = ''; normStarts = []; normEnds = []; caseStr = ''; caseIdx = [];
-      for (let i = 0; i < text.length;) {
-        const cp = text.codePointAt(i);
-        const step = cp > 0xffff ? 2 : 1;
-        const unit = text.slice(i, i + step);
-        if (step === 1 && SEP_NO_H.test(unit)) { i += 1; continue; }
-        const f = unit.toLowerCase().replace(/ς/g, 'σ');
-        normStr += f;
-        for (let k = 0; k < f.length; k++) { normStarts.push(i); normEnds.push(i + step); }
-        for (let k = 0; k < step; k++) { caseStr += text[i + k]; caseIdx.push(i + k); }
-        i += step;
-      }
-    };
-    for (const e of entries) {
-      if (e.raw.length < minLen) continue;
-      if (e.isNumeric) {
-        const digits = e.compactNum;
-        for (let i = 0; i < text.length; i++) {
-          if (text[i] !== digits[0]) continue;
-          let pos = i + 1, d = 1;
-          while (d < digits.length && pos < text.length) {
-            let sep = 0;
-            while (pos < text.length && sep < 3 && SEP_H.test(text[pos])) { pos += 1; sep += 1; }
-            if (pos >= text.length || text[pos] !== digits[d]) break;
-            pos += 1; d += 1;
-          }
-          if (d === digits.length && (digits.length > 3 || okBound(text, i, pos, true, digits))) out.push([i, pos]);
-        }
-      } else {
-        for (let at = lower.indexOf(e.lower); at !== -1; at = lower.indexOf(e.lower, at + e.lower.length)) {
-          const start = lowerStarts[at], end = lowerEnds[at + e.lower.length - 1];
-          if (e.lower.length > 3 || okBound(text, start, end, false, e.lower)) out.push([start, end]);
-        }
-        if (e.compact.length >= 3) {
-          prep();
-          for (let at = normStr.indexOf(e.compact); at !== -1; at = normStr.indexOf(e.compact, at + 1)) {
-            let ok = true;
-            for (let k = 1; k < e.compact.length; k++) if (normStarts[at + k] - normEnds[at + k - 1] > 3) { ok = false; break; }
-            if (!ok) continue;
-            const start = normStarts[at], end = normEnds[at + e.compact.length - 1];
-            const slice = text.slice(start, end);
-            const inserted = foldLower(slice).lower !== e.lower && /\s/.test(slice);
-            if ((e.compact.length === 3 || inserted) && !okBound(text, start, end, false, e.compact)) continue;
-            out.push([start, end]);
-          }
-        }
-      }
-      if (e.b64.length) {
-        prep();
-        for (const b64 of e.b64) {
-          for (let at = caseStr.indexOf(b64); at !== -1; at = caseStr.indexOf(b64, at + 1)) {
-            let ok = true;
-            for (let k = 1; k < b64.length; k++) if (caseIdx[at + k] - caseIdx[at + k - 1] - 1 > 3) { ok = false; break; }
-            if (!ok) continue;
-            const start = caseIdx[at];
-            let end = caseIdx[at + b64.length - 1] + 1;
-            let eq = 0;
-            while (eq < 2 && end < text.length && text[end] === '=') { end += 1; eq += 1; }
-            if (b64.length <= 4 && !okBound(text, start, end, false, b64)) continue;
-            out.push([start, end]);
-          }
-        }
-      }
-    }
-    return out;
-  };
-  const scanTokens = (text) => {
-    const out = [];
-    if (!text || text.length < 4) return out;
-    const seen = new Set();
-    const check = (re) => {
-      for (const m of text.matchAll(re)) {
-        const key = `${m.index}:${m[0].length}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        const dec = fromB64(m[0]);
-        if (dec) {
-          let hit = scanDirect(dec).length > 0;
-          if (!hit && dec.includes('%')) {
-            const pct = decPct(dec, false);
-            if (pct) hit = scanDirect(pct.text).length > 0;
-          }
-          if (!hit && dec.includes('+')) {
-            const pct = decPct(dec, true);
-            if (pct) hit = scanDirect(pct.text).length > 0;
-          }
-          if (hit) out.push([m.index, m.index + m[0].length]);
-        }
-      }
-    };
-    check(/[A-Za-z0-9+_-]{4,}={0,2}/g);
-    if (text.includes('/')) check(/[A-Za-z0-9+/_-]{4,}={0,2}/g);
-    if (text.length >= 6) {
-      for (const m of text.matchAll(/[0-9a-fA-F]{6,}/g)) {
-        const dec = fromHex(m[0]);
-        if (dec && scanDirect(dec, 3).length) out.push([m.index, m.index + m[0].length]);
-      }
-    }
-    return out;
-  };
-  const decPct = (text, plus) => {
-    let out = '', changed = false;
-    const map = [];
-    for (let i = 0; i < text.length;) {
-      if (text[i] === '%' && i + 2 < text.length && /^[0-9a-fA-F]{2}$/.test(text.slice(i + 1, i + 3))) {
-        const bytes = [], spans = [];
-        while (i + 2 < text.length && text[i] === '%' && /^[0-9a-fA-F]{2}$/.test(text.slice(i + 1, i + 3))) {
-          bytes.push(parseInt(text.slice(i + 1, i + 3), 16)); spans.push([i, i + 3]); i += 3;
-        }
-        for (let b = 0; b < bytes.length;) {
-          const f = bytes[b], need = f < 0x80 ? 1 : (f & 0xe0) === 0xc0 ? 2 : (f & 0xf0) === 0xe0 ? 3 : (f & 0xf8) === 0xf0 ? 4 : 0;
-          let dec = null;
-          if (need > 0 && b + need <= bytes.length) { try { dec = DEC_STRICT.decode(new Uint8Array(bytes.slice(b, b + need))); } catch { dec = null; } }
-          if (dec !== null) { changed = true; const s = spans[b][0], e = spans[b + need - 1][1]; for (let u = 0; u < dec.length; u++) map.push([s, e]); out += dec; b += need; }
-          else { const [s, e] = spans[b]; for (let k = s; k < e; k++) { out += text[k]; map.push([k, k + 1]); } b += 1; }
-        }
-        continue;
-      }
-      if (plus && text[i] === '+') { changed = true; out += ' '; map.push([i, i + 1]); i += 1; continue; }
-      out += text[i]; map.push([i, i + 1]); i += 1;
-    }
-    return changed ? { text: out, map } : null;
-  };
-  const decEnt = (text) => {
-    let out = '', changed = false;
-    const map = [];
-    for (let i = 0; i < text.length;) {
-      if (text[i] === '&') {
-        const rest = text.slice(i, i + 20);
-        let dec = null, len = 0;
-        const dm = /^&#([0-9]{1,7});?/.exec(rest), hm = !dm ? /^&#[xX]([0-9a-fA-F]{1,6});?/.exec(rest) : null, nm = !dm && !hm ? /^&([A-Za-z][A-Za-z0-9]{1,15});/.exec(rest) : null;
-        if (dm) { const cp = parseInt(dm[1], 10); if (cp > 0 && cp <= 0x10ffff) { dec = String.fromCodePoint(cp); len = dm[0].length; } }
-        else if (hm) { const cp = parseInt(hm[1], 16); if (cp > 0 && cp <= 0x10ffff) { dec = String.fromCodePoint(cp); len = hm[0].length; } }
-        else if (nm) { const h = ENT[nm[1]] ?? ENT[nm[1].toLowerCase()]; if (h !== undefined) { dec = h; len = nm[0].length; } }
-        if (dec !== null) { changed = true; for (let u = 0; u < dec.length; u++) map.push([i, i + len]); out += dec; i += len; continue; }
-      }
-      out += text[i]; map.push([i, i + 1]); i += 1;
-    }
-    return changed ? { text: out, map } : null;
-  };
-  const compose = (m1, m2) => m2.map(([s, e]) => [m1[s][0], m1[e - 1][1]]);
   const matchSpans = (text) => {
-    if (!text) return [];
-    const out = [...scanDirect(text), ...scanTokens(text)];
-    const addMapped = (t, m) => {
-      for (const [s, e] of [...scanDirect(t), ...scanTokens(t)]) out.push([m[s][0], m[e - 1][1]]);
-    };
-    if (text.includes('%') || text.includes('+')) {
-      for (const plus of text.includes('+') ? [false, true] : [false]) {
-        const r1 = decPct(text, plus);
-        if (!r1) continue;
-        addMapped(r1.text, r1.map);
-        if (r1.text.includes('%')) { const r2 = decPct(r1.text, plus); if (r2) addMapped(r2.text, compose(r1.map, r2.map)); }
+    const inWord = (i, letter) => i > 0 && i < text.length && letter.test(text[i - 1]) && letter.test(text[i]);
+    const words = squeeze(text, SPACE), numbers = known.some((k) => k.number) ? squeeze(text, SPACE_OR_HYPHEN) : words;
+    const spans = [];
+    for (const { find, number, short, tiny, spaced, letter } of known) {
+      const { out, from, to, gaps } = number ? numbers : words;
+      for (let k = out.indexOf(find); k >= 0; k = out.indexOf(find, k + 1)) {
+        const last = k + find.length - 1, start = from[k], end = to[last];
+        // Three characters turn up inside ordinary words and longer numbers, and so do letters read across a space
+        // ("cat sat" holds "cats"), so these must stand alone.
+        const alone = short || (!number && !spaced && gaps[k] !== gaps[last]);
+        // "s k" is not "sk": with under three letters, the space is part of what was typed.
+        if (tiny && gaps[k] === gaps[last]) continue;
+        if (!alone || (!inWord(start, letter) && !inWord(end, letter))) spans.push([start, end]);
       }
     }
-    if (text.includes('&')) {
-      const e1 = decEnt(text);
-      if (e1) {
-        addMapped(e1.text, e1.map);
-        if (e1.text.includes('%')) { const ep = decPct(e1.text, false); if (ep) addMapped(ep.text, compose(e1.map, ep.map)); }
-        if (e1.text.includes('&')) { const e2 = decEnt(e1.text); if (e2) addMapped(e2.text, compose(e1.map, e2.map)); }
-      }
-    }
-    return out;
+    return spans;
   };
 
   const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE', 'META', 'LINK', 'OPTION', 'OPTGROUP']);
@@ -2545,6 +2366,22 @@ function rowAt(start) {
 }
 
 /**
+ * The whole name of the button under a press, from the node Chrome hit: its text, label, title and value, however long.
+ * `submitsAt` reads no text past 40 characters, and the server names a button by more. '' for anything but a button: a
+ * box that takes clicks can hold many rows, and its words tell none of them. Runs in the walk's own world.
+ */
+function buttonAt(start) {
+  for (let e = start; e; e = e.parentElement ?? e.getRootNode?.()?.host ?? null) {
+    if (e.nodeType !== 1) continue;
+    const tag = String(e.localName ?? '').toLowerCase();
+    const input = tag === 'input' && /^(?:submit|button|image)$/i.test(e.getAttribute('type') ?? '');
+    if (input || tag === 'button' || e.getAttribute('role') === 'button') return [e.innerText || e.textContent, e.getAttribute('aria-label'), e.getAttribute('title'), input ? e.value : ''].filter(Boolean).join(' ');
+    if (['a', 'input', 'select', 'textarea', 'summary', 'label'].includes(tag) || /^(?:link|menuitem|option|tab|switch|checkbox|radio)/.test(e.getAttribute('role') ?? '') || e.getAttribute('onclick') !== null) return '';
+  }
+  return '';
+}
+
+/**
  * What a free walk asks the person before: the control a click, Enter or Space, or a typed new line would
  * press that sends something, unless the server marked it or has opened writes for a deed its plan approved: its name
  * and its row (`pressedNow`), or null. `around` runs the look (the badge hides for it).
@@ -2570,9 +2407,9 @@ function pressOf(tab, name, req) {
 
 /**
  * What a click, Enter or Space, or a typed new line would press now, whether or not it sends, read as `submitIn` reads
- * it: `{ said, row, node }`, `said` its name, null when it sends nothing, or UNREADABLE. Read when a press is asked
- * about and again right before a Yes presses it (control.js): a row that changed meanwhile is not pressed. Null for
- * anything else.
+ * it: `{ said, row, name, node }`, `said` its name, null when it sends nothing, or UNREADABLE, `name` a button's whole
+ * name (`buttonAt`). Read when a press is asked about and again right before a Yes presses it (control.js): a row that
+ * changed meanwhile is not pressed. Null for anything else.
  */
 export async function pressedNow(name, req, around = (look) => look()) {
   const tab = walk;
@@ -2580,14 +2417,14 @@ export async function pressedNow(name, req, around = (look) => look()) {
   return how ? pressIn(tab, how.at, how.enter, around) : null;
 }
 
-/** A press at `at`, or a key's at the focus (`at` null), read: `{ said, row, node }`, `node` the one pressed. */
+/** A press at `at`, or a key's at the focus (`at` null), read: `{ said, row, name, node }`, `node` the one pressed. */
 async function pressIn(tab, at, enter, around) {
   // A click: from the node Chrome hits, inside closed shadow roots too (cross-model read), read in the walk's own world.
   // A key: from the deepest node focus is on. One it can't reach from there (in a frame) is asked about.
   const found = await around(() => (at ? clickedControl(tab, at) : focusedControl(tab, enter))).catch(() => null);
   // Unreadable, or a control it can't read into: asked about, as the person can see what it is.
-  if (!found || found.value === '\u0000unread') return { said: UNREADABLE, row: '', node: found?.node };
-  return { said: typeof found.value === 'string' && found.value ? found.value : null, row: typeof found.row === 'string' ? found.row : '', node: found.node };
+  if (!found || found.value === '\u0000unread') return { said: UNREADABLE, row: '', name: '', node: found?.node };
+  return { said: typeof found.value === 'string' && found.value ? found.value : null, row: typeof found.row === 'string' ? found.row : '', name: typeof found.name === 'string' ? found.name : '', node: found.node };
 }
 
 /** `submitsAt` on the node Chrome hits at `at`, as the walk's own world sees it, with its row (`rowAt`). */
@@ -2614,11 +2451,11 @@ async function focusedControl(tab, enter) {
   return controlOf(result.objectId, node?.backendNodeId, `null, ${enter === true}`);
 }
 
-/** `submitsAt(args, this)` and `rowAt(this)` on the node `objectId` holds, released after: `{ value, row, node }`. */
+/** `submitsAt(args, this)`, `rowAt(this)` and `buttonAt(this)` on the node `objectId` holds, released after: `{ value, row, name, node }`. */
 async function controlOf(objectId, node, args) {
   try {
-    const { result, exceptionDetails } = await cmd('Runtime.callFunctionOn', { objectId, functionDeclaration: `function () { return { said: (${submitsAt})(${args}, this), row: (() => { try { return (${rowAt})(this); } catch { return ''; } })() }; }`, returnByValue: true });
-    return exceptionDetails ? null : { value: result?.value?.said, row: result?.value?.row, node };
+    const { result, exceptionDetails } = await cmd('Runtime.callFunctionOn', { objectId, functionDeclaration: `function () { return { said: (${submitsAt})(${args}, this), row: (() => { try { return (${rowAt})(this); } catch { return ''; } })(), name: (() => { try { return (${buttonAt})(this); } catch { return ''; } })() }; }`, returnByValue: true });
+    return exceptionDetails ? null : { value: result?.value?.said, row: result?.value?.row, name: result?.value?.name, node };
   } finally {
     await cmd('Runtime.releaseObject', { objectId }).catch(() => undefined);
   }
@@ -4826,7 +4663,7 @@ export const ops = {
     const goes = tab ? ownsTab(tab) : false;
     if (tab) rememberTyped(tab);
     if (tab) tab.ending = true;
-    if (tab) for (const hook of hooks.closing) { try { await hook(tab); } catch { /* the tab may be gone */ } }
+    if (tab) for (const hook of hooks.closing) await farewell((async () => hook(tab))());
     if (tab && emptied(tab, 'closed', goes)) {
       await tab.emptying;
       if (walk !== tab) return { writes: writesOf(tab) };
@@ -4834,9 +4671,7 @@ export const ops = {
     walk = null;
     clearWalkSecrets(tab);
     if (tab) {
-      await releaseMouse(tab);
-      await unsize(tab);
-      await unhook(tab);
+      await farewell(Promise.all([releaseMouse(tab), unsize(tab), unhook(tab)]));
       await chrome.debugger.detach({ tabId: tab.tabId }).catch(() => undefined);
       await letGo(tab, 'closed', goes);
     }
