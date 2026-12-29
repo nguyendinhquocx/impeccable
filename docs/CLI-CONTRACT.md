@@ -3568,6 +3568,20 @@ missing the scope; `status` signed out, in text and `--json`; `taste` and `taste
 they print the sign-in line; `loop listen` when signed out, expired or refused
 (401); and journeys.
 
+`loop listen` is one per sign-in per machine: while one runs it holds
+`listen.lock` in the account's folder (its process id goes in `listen.pid`
+beside it), and a
+second one for the same sign-in, other than `--once`, prints ``Another `impeccable
+loop listen` (process <pid>) is already listening for this sign-in on this
+machine. One listener wakes every session; stop it before starting another.``
+and exits 1 before it asks the service for anything. Every events connect spends
+from the person's connect budget, which their Loop app shares. Between connects
+it waits 1 s, doubling to at most 300 s, each wait drawn from the upper half of
+its step; a connection that stayed up 15 s starts the steps over. A refused
+connect (429) waits at least its `Retry-After` in seconds (30 when it gives
+none, at most 3600) plus up to a fifth more, and prints `loop listen: the service
+asked this sign-in to slow down; connecting again in <n>s`.
+
 ## DESIGN.md sync
 
 There is no `impeccable health` verb and no `impeccable uploads` verb any more:
@@ -3719,7 +3733,7 @@ Within a single 30-second budget it loads the page once at desktop 1440×900
 and once at phone 390×844, hides consent banners and overlays as the URL scan
 does, scrolls through it a window at a time (2.5 s at most) so what loads on
 scroll is there, and takes a full-page JPEG at quality 80, at most 20000 px
-tall. A capture over 300,000 bytes is re-encoded at 60, then 40, then cut
+tall. A capture over 1,000,000 bytes is re-encoded at 60, then 40, then cut
 from the bottom (to seven tenths at a time, never below the viewport height)
 until it fits; the height sent is the height kept. When the full-page capture
 fails or never fits, the first screen is taken instead, as a viewport JPEG
